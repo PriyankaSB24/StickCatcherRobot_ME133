@@ -1,0 +1,55 @@
+<?xml version="1.0"?>
+<!-- virtualbase_snippet.urdf
+-->
+
+  <link name="world"/>
+
+  <!-- slide along x -->
+  <joint name="basex" type="prismatic">
+    <parent link="world"/>
+    <child  link="basexlink"/>
+    <axis   xyz="1 0 0"/>
+    <limit  lower="-10.0" upper="10.0" effort="0.0" velocity="0.0"/>
+  </joint>
+  <link name="basexlink"/>
+
+  <!-- slide along y -->
+  <joint name="basey" type="prismatic">
+    <parent link="basexlink"/>
+    <child  link="baseylink"/>
+    <axis   xyz="0 1 0"/>
+    <limit  lower="-10.0" upper="10.0" effort="0.0" velocity="0.0"/>
+  </joint>
+  <link name="baseylink"/>
+
+  <!-- slide along z not belw floor-->
+  <joint name="basez" type="prismatic">
+    <parent link="baseylink"/>
+    <child  link="basezlink"/>
+    <axis   xyz="0 0 1"/>
+    <limit  lower="  0.0" upper=" 3.0" effort="0.0" velocity="0.0"/>
+  </joint>
+  <link name="basezlink"/>
+
+  <!-- yaw, then pitch, then roll -->
+  <joint name="baseyaw" type="continuous">
+    <parent link="basezlink"/>
+    <child  link="baseyawlink"/>
+    <axis   xyz="0 0 1"/>
+  </joint>
+  <link name="baseyawlink"/>
+
+  <joint name="basepitch" type="continuous">
+    <parent link="baseyawlink"/>
+    <child  link="basepitchlink"/>
+    <axis   xyz="0 1 0"/>
+  </joint>
+  <link name="basepitchlink"/>
+
+  <joint name="baseroll" type="continuous">
+    <parent link="basepitchlink"/>
+    <child  link="pelvis"/>
+    <axis   xyz="1 0 0"/>
+  </joint>
+
+  <!-- ..pelvis stuff after >
