@@ -5,8 +5,6 @@ ME/CS/EE 133a final project - Atlas catches a randomly dropped stick.
 Team: Priyanka, Jenny, Katie
 
 https://docs.google.com/document/d/1YoZTJPoujT3qExUKqXEzDIid0VnyyDaPFpnXUgqOg4g/edit?tab=t.0
-<<<<<<< HEAD
-=======
 
 
 # --- one time --- 
@@ -36,4 +34,3 @@ ros2 topic hz /hand
 ros2 topic echo /stick/result --once
 
 ros2 topic echo /stick/twist --once   
->>>>>>> c3f4c24292cba0e0cc8ba3238f84edd4c36bb3e0
