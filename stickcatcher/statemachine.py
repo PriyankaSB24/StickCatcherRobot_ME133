@@ -1,50 +1,51 @@
 '''
 states:
-wait: sits at home pose until catchable stick is available
-step_reach: steps off the home pose and reaches hand to intercept
-grab: holds stick momentarily 
-reset: returns to home base, starts process over 
+WAIT: wait at the home pose
+STEP_REACH: reach toward the selected interception point
+GRAB: temporarily hold the caught stick
+RESET: return home unless another stick can be caught
 
-catch point and time will be pulled from stickpredict.feasible_intercept()
-which returns a point where the hand has enough time to reach
-    - if there is a feasible intercept, go 
-    - catch.py calls feasible_intercept(), passes result
-    - catch.py will call update() every cycle and builds task trajectory based on the current state
+The simulator determines whether the stick was caught or missed.
 '''
+
 import numpy as np
 
-#state names
+
 WAIT = 'WAIT'
 STEP_REACH = 'STEP_REACH'
 GRAB = 'GRAB'
 RESET = 'RESET'
 
+
 class StateMachine:
-    # initialization
-    def __init__(self, tol=0.03, tlate=0.2, tgrab=0.2, treset=3.0):
-        self.tol = tol      #distance between the hand to stick (guessed for now because dont have sizes)
-        self.tlate = tlate  #time past thit to give up
-        self.tgrab = tgrab  #seconds holding onto stick (estimate)
-        self.treset = treset    #time it takes to come back home
 
-        #initializing state and intercept 
+    def __init__(self, tol=0.03, tlate=0.2,
+                 tgrab=1.0, treset=1.5):
+
+        self.tol = tol
+        self.tlate = tlate
+        self.tgrab = tgrab
+        self.treset = treset
+
         self.state = WAIT
-        self.tenter = 0.0   #time when the state begins
-        self.thit = None    #interception time
-        self.phit = None    #interception position
-        self.caught = False #if the stick was caught or not 
-        self.newstick = False   #indicates expectation for next stick
+        self.tenter = 0.0
 
-    #indicates time since entering the current state
+        self.thit = None
+        self.phit = None
+
+        self.caught = False
+        self.newstick = False
+        self.result = None
+
+    # Time since entering the current state
     def elapsed(self, t):
         return t - self.tenter
 
-    #indicates the fraction of how far off it is from getting the stick
+    # Fraction of reaching trajectory completed
     def reachFrac(self, t):
         T = max(self.thit - self.tenter, 1e-6)
-        return min(max((t - self.tenter) / T, 0.0), 1.0)
+        return np.clip(self.elapsed(t) / T, 0.0, 1.0)
 
-    #checks new stick request
     def checknewstick(self):
         new = self.newstick
         self.newstick = False
@@ -54,40 +55,71 @@ class StateMachine:
         self.state = state
         self.tenter = t
 
-    '''
-    update calls every cycle 
-    t: the current time
-    tip_p: current position of hand
-    stick_p: current position of the stick
-    pc, tau: catch point and time, returned by feasible_intercept(p, v, phand)
-                returns none for both if there is no stick or no catch 
-    '''
+    # Receive the actual result from the simulator
+    def setresult(self, result):
+        self.result = result
+
+    # Begin reaching toward a new stick
+    def startreach(self, t, pc, tau):
+        self.phit = np.asarray(pc).copy()
+        self.thit = t + tau
+
+        self.caught = False
+        self.newstick = False
+        self.result = None
+
+        self.goto(t, STEP_REACH)
+
+    # Update the controller state
     def update(self, t, tip_p, stick_p, pc, tau):
-        if self.state == WAIT:
-            if (stick_p is not None) and (pc is not None):
-                self.phit = np.array(pc)
-                self.thit = t + tau
-                self.goto(t, STEP_REACH)
+
+        # Process the simulator's actual catch result
+        if self.result is not None:
+
+            result = self.result
+            self.result = None
+
+            if self.state == STEP_REACH:
+
+                if result == 'CAUGHT':
+                    self.caught = True
+                    self.goto(t, GRAB)
+
+                elif result == 'MISSED':
+                    self.caught = False
+                    self.goto(t, RESET)
+
+                return self.state
+
+        # Check whether a feasible interception exists
+        feasible = (
+            stick_p is not None
+            and pc is not None
+            and tau is not None
+            and tau > 0.0
+        )
+
+        # Allow catching from WAIT or RESET
+        if self.state in [WAIT, RESET]:
+
+            if feasible:
+                self.startreach(t, pc, tau)
+
+            elif self.state == RESET:
+                if self.elapsed(t) >= self.treset:
+                    self.newstick = True
+                    self.goto(t, WAIT)
 
         elif self.state == STEP_REACH:
-            #defines caught stick, missed, or to continue
+
+            # Wait for the simulator's catch/miss result
             if stick_p is None:
-                self.caught = False
-                self.goto(t, RESET)
-            elif np.linalg.norm(tip_p - stick_p) < self.tol:
-                self.caught = True
-                self.goto(t, GRAB)
-            elif t > self.thit + self.tlate:
                 self.caught = False
                 self.goto(t, RESET)
 
         elif self.state == GRAB:
+
             if self.elapsed(t) >= self.tgrab:
                 self.goto(t, RESET)
-
-        else:
-            if self.elapsed(t) >= self.treset:
-                self.newstick = True 
-                self.goto(t, WAIT)
 
         return self.state

@@ -4,6 +4,10 @@
         * This file contains only math, no ROS.
 
     The functions do the following: 
+        * roty(theta) --> R
+            - rotation matrix about the world y-axis
+        * predict_rotation(R, wy, tau) --> Rd
+            - predict stick orientation after tau seconds
         * predict(p, v, tau) --> (pd, vd)
             - predict the position & velocity after tau seconds
         * intercept(p, v) --> (pc, tau)
@@ -17,6 +21,19 @@ from math import sqrt
 
 G = 9.81
 ZCATCH = 1.05 # fixed catching height in meters
+
+# Rotation matrix about the world y-axis
+def roty(theta):
+    c = np.cos(theta)
+    s = np.sin(theta)
+    # rot_y below :)
+    return np.array([[c, 0.0, s],
+                     [0.0, 1.0, 0.0],
+                     [-s, 0.0, c]])
+
+# Predict stick orientation after tau seconds
+def predict_rotation(R, wy, tau):
+    return roty(wy * tau) @ R
 
 # predict the position and velocity after tau seconds.
 def predict(p, v, tau, g=G):

@@ -32,7 +32,8 @@ from geometry_msgs.msg  import PoseStamped, TwistStamped
 from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg       import Bool, String, Int32
 
-from stickcatcher.stickpredict import predict
+from stickcatcher.stickpredict import predict, roty, predict_rotation
+from utils.TransformHelpers import (R_from_T, T_from_Pose, Pose_from_Rp)
 
 #----------simulation parameters------------------------
 DT = 0.01 # simulation time step in seconds
@@ -41,8 +42,11 @@ SPAWNZ = 2.20 # height at which sticks are suspended above Atlas
 #-------------Stick dimensions & arrangement------------
 NSTICKS = 7
 LENGTH = 0.25 
-RADIUS = 0.018 
-ARCRADIUS = 0.55 # radius of the semicircle in front of Atlas
+RADIUS = 0.018 # radius of individual sticks
+ARCRADIUS = 0.67 # radius of the semicircle in front of Atlas
+TILT = np.radians(0.0) # initial stick tilt
+SPIN = 6.7 # (constant, therefore arbitrary) angular velocity about world y (rad/s)
+ANGTOL = np.radians(5.0) # allowed wrist alignment error cuz like you dont gotta match perfectly (true true)
 
 #------------Game timing------------------------------------
 WAITMIN = 1.5 # minimum time to wait before releasing the next stick
@@ -75,6 +79,15 @@ class StickSim(Node):
         self.active = None
         self.p = np.zeros(3)
         self.v = np.zeros(3)
+
+        # Stick orientation and angular velocity
+        self.R0 = roty(TILT)
+        self.R = self.R0.copy()
+        self.wy = 0.0
+
+        # Hand orientation
+        self.Rhand = np.eye(3)
+        self.Roffset = np.eye(3)
 
         # latest hand position & grabbing command [grab is True when the stick is grabbed... DUH]
         self.phand = None
@@ -111,10 +124,11 @@ class StickSim(Node):
 
     #--------------------ROS callbacks---------------------------------
 
-    # receive the hand position in the world frame
+    # receive the hand position & orientation in the world frame
     def recWhand(self, msg):
-        p = msg.pose.position # geometry_msgs/Point
+        p = msg.pose.position
         self.phand = np.array([p.x, p.y, p.z])
+        self.Rhand = R_from_T(T_from_Pose(msg.pose))
         self.handtime = self.get_clock().now()
 
     # receive the robot's grab command
@@ -135,6 +149,8 @@ class StickSim(Node):
 
         self.p = self.positions[self.active].copy()
         self.v = np.zeros(3)
+        self.R = self.R0.copy()
+        self.wy = SPIN
         self.tstart = self.t
         self.state = 'FALL'
 
@@ -145,41 +161,66 @@ class StickSim(Node):
         # Send the first measurement immediately after release.
         self.publishstick()
 
-    # check whether the hand is close enough to catch the stick
+    # Check whether the hand can catch the rotating stick
     def caught(self):
-        # ignore if the hand position is unknown or the stick is not being grabbed
         if self.phand is None or not self.grab:
-            return False 
+            return False
 
-        # ignore old hand measurements
-        age = (self.get_clock().now() - self.handtime).nanoseconds * 1e-9 # age of the hand measurement in seconds
+        # Ignore old hand measurements
+        age = (self.get_clock().now() - self.handtime).nanoseconds * 1e-9
+
         if age > 0.10:
             return False
 
-        # find the closest point on the stick's centerline
-        closest = self.p.copy()
-        closest[2] = np.clip(self.phand[2], # constrain the z-coordinate to the stick's length
-                             self.p[2] - LENGTH / 2, # bottom of the stick
-                             self.p[2] + LENGTH / 2) # top of the stick
+        # Long axis of the stick in the world frame
+        u = self.R[:, 2]
+
+        # Closest point on the tilted stick's centerline
+        s = np.dot(self.phand - self.p, u)
+        s = np.clip(s, -LENGTH / 2, LENGTH / 2)
+        closest = self.p + s * u
         distance = np.linalg.norm(self.phand - closest)
 
-        return (distance <= CATCHTOL) # [True/False] if the hand is close enough to catch the stick
+        # Wrist direction in the world frame
+        wrist = self.Rhand[:, 0]
+
+        # Wrist must be approximately perpendicular to stick
+        aligned = abs(np.dot(wrist, u)) <= np.sin(ANGTOL)
+
+        return distance <= CATCHTOL and aligned
 
     # finish/result of the current attempt & update the score
     def finish(self, success):
         self.tstart = self.t # reset the timer for the next state
         self.v = np.zeros(3)
+        self.wy = 0.0
 
         if success:
             self.state = 'CAUGHT'
             self.score += 1
+            
+            # Stick long axis and wrist direction in world frame
+            u = self.R[:, 2]
+            wrist = self.Rhand[:, 0]
+            
+            # Angle between the wrist and the stick
+            relative_angle = np.degrees(np.arccos(np.clip(np.dot(wrist, u), -1.0, 1.0)))
+
+            # Deviation from perfect perpendicularity
+            angle_error = abs(90.0 - relative_angle)
+            self.get_logger().info("\n"
+                                   "Relative angle: %.2f deg\n"
+                                   "Orientation error: %.2f deg"
+                                   % (relative_angle, angle_error))
+            
             # keep the caught stick attached to the hand
-            self.offset = self.p - self.phand
+            self.offset = self.Rhand.T @ (self.p - self.phand)
+            self.Roffset = self.Rhand.T @ self.R
             result = 'CAUGHT'
         else:
             self.state = 'MISSED'
             # store the stick's position on the ground
-            self.missed[self.active] = self.p.copy()
+            self.missed[self.active] = (self.p.copy(), self.R.copy())
             result = 'MISSED'
 
         # publish the result & score & log it
@@ -220,10 +261,7 @@ class StickSim(Node):
         pose.header.stamp = stamp
         pose.header.frame_id = 'world'
         # set the position & orientation of the stick
-        pose.pose.position.x = float(self.p[0])
-        pose.pose.position.y = float(self.p[1])
-        pose.pose.position.z = float(self.p[2])
-        pose.pose.orientation.w = 1.0
+        pose.pose = Pose_from_Rp(self.R, self.p)
         self.pubpose.publish(pose)
 
         twist = TwistStamped()
@@ -233,12 +271,13 @@ class StickSim(Node):
         twist.twist.linear.x = float(self.v[0])
         twist.twist.linear.y = float(self.v[1])
         twist.twist.linear.z = float(self.v[2])
+        twist.twist.angular.y = float(self.wy)
         self.pubtwist.publish(twist)
 
     #--------------------Marker visualization in RViz-----------------------------
 
     # create a cylinder marker representing a stick
-    def cylinder(self, index, p, color):
+    def cylinder(self, index, p, color, R=None):
         marker = Marker()
 
         # set the misc. things needed to add the marker
@@ -250,10 +289,9 @@ class StickSim(Node):
         marker.action = Marker.ADD
 
         # set the position & orientation of the cylinder
-        marker.pose.position.x = float(p[0])
-        marker.pose.position.y = float(p[1])
-        marker.pose.position.z = float(p[2])
-        marker.pose.orientation.w = 1.0
+        if R is None:
+            R = self.R0
+        marker.pose = Pose_from_Rp(R, p)
 
         # set the scale & color of the cylinder
         marker.scale.x = 2.0 * RADIUS
@@ -330,17 +368,16 @@ class StickSim(Node):
                     color = (0.5, 0.5, 0.5)
                 else: # stick is falling/not yet caught
                     color = (0.9, 0.1, 0.1)
-                markers.markers.append(
-                    self.cylinder(i, p, color))
+                markers.markers.append(self.cylinder(i, p, color, self.R))
                 
             elif i in self.remaining:
                 # sticks that are still suspended above Atlas
                 markers.markers.append(self.cylinder(i, self.positions[i], (0.9, 0.1, 0.1)))
 
             elif i in self.missed:
-                # previously missed sticks remain on the ground
-                markers.markers.append(self.cylinder(i, self.missed[i], (0.5, 0.5, 0.5)))
-
+                # sticks that have been missed and are on the ground
+                p, R = self.missed[i]
+                markers.markers.append(self.cylinder(i, p, (0.5, 0.5, 0.5), R))
             else:
                 # previously caught sticks are removed
                 markers.markers.append(self.deletemarker(i))
@@ -366,9 +403,14 @@ class StickSim(Node):
         elif self.state == 'FALL':
             tau = self.t - self.tstart
             self.p, self.v = predict(self.positions[self.active], np.zeros(3), tau)
+            self.R = predict_rotation(self.R0, self.wy, tau)
+            
+            # Vertical extent of the tilted cylinder
+            uz = abs(self.R[2, 2])
+            height = (LENGTH / 2 * uz + RADIUS * np.sqrt(max(0.0, 1.0 - uz**2)))
             # check whether the stick has hit the ground
-            if self.p[2] <= LENGTH / 2:
-                self.p[2] = LENGTH / 2
+            if self.p[2] <= height:
+                self.p[2] = height
                 self.finish(False)
             # check whether Atlas has caught the stick
             elif self.caught():
@@ -381,7 +423,8 @@ class StickSim(Node):
             # a caught stick follows the hand temporarily
             if self.state == 'CAUGHT':
                 if self.phand is not None:
-                    self.p = self.phand + self.offset
+                    self.p = self.phand + self.Rhand @ self.offset
+                    self.R = self.Rhand @ self.Roffset
             if self.t - self.tstart >= HOLDTIME: # wait for HOLDTIME seconds before releasing the stick
                 self.active = None
                 self.grab = False
