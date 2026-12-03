@@ -37,13 +37,13 @@ from utils.TransformHelpers import (R_from_T, T_from_Pose, Pose_from_Rp)
 
 #----------simulation parameters------------------------
 DT = 0.01 # simulation time step in seconds
-SPAWNZ = 2.20 # height at which sticks are suspended above Atlas
+SPAWNZ = 2.50 # height at which sticks are suspended above Atlas
 
 #-------------Stick dimensions & arrangement------------
 NSTICKS = 7
 LENGTH = 0.25 
 RADIUS = 0.018 # radius of individual sticks
-ARCRADIUS = 0.67 # radius of the semicircle in front of Atlas
+ARCRADIUS = 0.72 # radius of the semicircle in front of Atlas
 TILT = np.radians(0.0) # initial stick tilt
 SPIN = 6.7 # (constant, therefore arbitrary) angular velocity about world y (rad/s)
 ANGTOL = np.radians(5.0) # allowed wrist alignment error cuz like you dont gotta match perfectly (true true)

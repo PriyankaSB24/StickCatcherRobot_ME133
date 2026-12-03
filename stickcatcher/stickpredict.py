@@ -64,26 +64,26 @@ def intercept(p, v, zcatch=ZCATCH, g=G):
 
 
 # find a catch point that the hand has enough time to reach
-def feasible_intercept(p, v, phand, vmax=3.0, zmin=0.9, zmax=1.4, g=G):
+def feasible_intercepts(p, v, phand, vmax=3.0, zmin=0.9, zmax=1.4, n=26, g=G):
     phand = np.asarray(phand).reshape(3) # hand position in world frame
-
+    candidates = []
     # try higher catch points first, then lower ones.
-    for zcatch in np.linspace(zmax, zmin, 26):
-
+    for zcatch in np.linspace(zmax, zmin, n):
         pc, tau = intercept(p, v, zcatch, g)
 
         if pc is None: # the stick has already passed below the catching height
             continue
 
-        distance = np.linalg.norm(pc - phand)
+        #distance = np.linalg.norm(pc - phand)
 
         # a quintic spline has a peak speed of 1.875*d/T from previous sets 
         # [and also my cheat sheet TEEHEE]
-        treach = 1.875 * distance / vmax
+        # treach = 1.875 * distance / vmax
 
         # allow at least 0.1 seconds to react
-        if tau >= max(treach, 0.10): 
-            return pc, tau
+        if tau >= max(1.875 * np.linalg.norm(pc - phand) / vmax, 0.10): 
+            candidates.append((pc, tau))
+    return candidates
 
     # no suitable catch point was found.
     return None, None
