@@ -37,13 +37,15 @@ from utils.TransformHelpers import (R_from_T, T_from_Pose, Pose_from_Rp)
 
 #----------simulation parameters------------------------
 DT = 0.01 # simulation time step in seconds
-SPAWNZ = 2.50 # height at which sticks are suspended above Atlas
+SPAWNZ = 3.20 # height at which sticks are suspended above Atlas
 
 #-------------Stick dimensions & arrangement------------
 NSTICKS = 7
 LENGTH = 0.25 
 RADIUS = 0.018 # radius of individual sticks
-ARCRADIUS = 0.72 # radius of the semicircle in front of Atlas
+ARCRADIUS = 1.05 # radius of the semicircle in front of Atlas
+SPINVAR = 0.0 # random spin, +- this fraction of SPIN (stress test)
+TILTVAR = 0.0 # random initial tilt +- (rad)
 TILT = np.radians(0.0) # initial stick tilt
 SPIN = 6.7 # (constant, therefore arbitrary) angular velocity about world y (rad/s)
 ANGTOL = np.radians(5.0) # allowed wrist alignment error cuz like you dont gotta match perfectly (true true)
@@ -55,7 +57,7 @@ HOLDTIME = 1.0 # time to hold a caught stick before releasing it
 RESETTIME = 5.0 # time to display the final score before starting a new round
 
 # Maximum distance between hand and stick for a catch.
-CATCHTOL = 0.08
+HANDOPEN = 0.16
 
 
 class StickSim(Node):
@@ -64,10 +66,20 @@ class StickSim(Node):
 
         super().__init__('sticksim')
 
+        #params for stress testing different sticks 
+        self.radius = float(self.declare_parameter('radius', RADIUS).value)
+        self.arcradius = float(self.declare_parameter('arcradius', ARCRADIUS).value)
+        self.spinvar = float(self.declare_parameter('spinvar', SPINVAR).value)
+        self.tiltvar = float(self.declare_parameter('tiltvar', TILTVAR).value)
+        self.spawnz = float(self.declare_parameter('spawnz', SPAWNZ).value)
+        self.catchtol = HANDOPEN / 2 - self.radius
+        self.get_logger().info("stick radius %.3f, arc radius %.2f, catch tol %.3f"
+                               % (self.radius, self.arcradius, self.catchtol))
+
         # arrange sticks in a semicircle from -y to +y
         # passing through +x (in front of Atlas)
         angles = np.radians(np.linspace(-90, 90, NSTICKS))
-        self.positions = np.array([[ARCRADIUS * np.cos(a), ARCRADIUS * np.sin(a), SPAWNZ] for a in angles])
+        self.positions = np.array([[self.arcradius * np.cos(a), self.arcradius * np.sin(a), self.spawnz] for a in angles])
 
         # sticks that have not yet been released
         self.remaining = list(range(NSTICKS))
@@ -95,6 +107,11 @@ class StickSim(Node):
         self.grab = False
         self.offset = np.zeros(3)
 
+        self.plhand = None
+        self.Rlhand = np.eye(3)
+        self.lhandtime = None
+        self.closest = np.inf  # closest (worse hand) dist this drop, for stress test
+
         # game state & timing
         self.state = 'WAIT'
         self.t = 0.0
@@ -114,7 +131,8 @@ class StickSim(Node):
         self.pubmarkers = self.create_publisher(MarkerArray, '/stick/markers', 10)
 
         # subscribers
-        self.create_subscription(PoseStamped, '/hand', self.recWhand, 10)
+        self.create_subscription(PoseStamped, '/hand/right', self.recWhand, 10)
+        self.create_subscription(PoseStamped, '/hand/left', self.recLhand, 10)
         self.create_subscription(Bool, '/stick/grab', self.recgrab, 10)
 
         # run the simulation at 100 Hz [DT = 0.01 seconds]
@@ -130,6 +148,12 @@ class StickSim(Node):
         self.phand = np.array([p.x, p.y, p.z])
         self.Rhand = R_from_T(T_from_Pose(msg.pose))
         self.handtime = self.get_clock().now()
+
+    def recLhand(self, msg):
+        p = msg.pose.position
+        self.plhand = np.array([p.x, p.y, p.z])
+        self.Rlhand = R_from_T(T_from_Pose(msg.pose))
+        self.lhandtime = self.get_clock().now()
 
     # receive the robot's grab command
     def recgrab(self, msg):
@@ -149,9 +173,11 @@ class StickSim(Node):
 
         self.p = self.positions[self.active].copy()
         self.v = np.zeros(3)
+        self.R0 = roty(TILT + random.uniform(-self.tiltvar, self.tiltvar))
         self.R = self.R0.copy()
-        self.wy = SPIN
+        self.wy = SPIN * (1.0 + random.uniform(-self.spinvar, self.spinvar))
         self.tstart = self.t
+        self.closest = np.inf
         self.state = 'FALL'
 
         self.grab = False
@@ -161,33 +187,44 @@ class StickSim(Node):
         # Send the first measurement immediately after release.
         self.publishstick()
 
-    # Check whether the hand can catch the rotating stick
-    def caught(self):
-        if self.phand is None or not self.grab:
-            return False
-
-        # Ignore old hand measurements
-        age = (self.get_clock().now() - self.handtime).nanoseconds * 1e-9
-
-        if age > 0.10:
-            return False
-
+    # distance from one hand to the stick centerline + is the wrist perp to the stick
+    def handcheck(self, phand, Rhand):
         # Long axis of the stick in the world frame
         u = self.R[:, 2]
 
         # Closest point on the tilted stick's centerline
-        s = np.dot(self.phand - self.p, u)
+        s = np.dot(phand - self.p, u)
         s = np.clip(s, -LENGTH / 2, LENGTH / 2)
         closest = self.p + s * u
-        distance = np.linalg.norm(self.phand - closest)
-
-        # Wrist direction in the world frame
-        wrist = self.Rhand[:, 0]
+        distance = np.linalg.norm(phand - closest)
 
         # Wrist must be approximately perpendicular to stick
+        wrist = Rhand[:, 0]
         aligned = abs(np.dot(wrist, u)) <= np.sin(ANGTOL)
+        return distance, aligned
+    
+    # Check whether the hand can catch the rotating stick
+    def caught(self):
+        if self.phand is None or self.plhand is None:
+            return False
 
-        return distance <= CATCHTOL and aligned
+        # Ignore old hand measurements
+        now = self.get_clock().now()
+        if (now - self.handtime).nanoseconds * 1e-9 > 0.10:
+            return False
+        if (now - self.lhandtime).nanoseconds * 1e-9 > 0.10:
+            return False
+
+        (dr, okr) = self.handcheck(self.phand, self.Rhand)
+        (dl, okl) = self.handcheck(self.plhand, self.Rlhand)
+        if not self.grab:
+            return False
+        # closest (worse hand) dist while grabbing, for the stress test plot
+        if okr and okl:
+            self.closest = min(self.closest, max(dr, dl))
+        if self.catchtol <= 0.0:
+            return False
+        return dr <= self.catchtol and dl <= self.catchtol and okr and okl
 
     # finish/result of the current attempt & update the score
     def finish(self, success):
@@ -294,8 +331,8 @@ class StickSim(Node):
         marker.pose = Pose_from_Rp(R, p)
 
         # set the scale & color of the cylinder
-        marker.scale.x = 2.0 * RADIUS
-        marker.scale.y = 2.0 * RADIUS
+        marker.scale.x = 2.0 * self.radius
+        marker.scale.y = 2.0 * self.radius
         marker.scale.z = LENGTH
 
         # set the color of the cylinder
@@ -334,7 +371,7 @@ class StickSim(Node):
         # set the position & orientation of the score marker
         marker.pose.position.x = 0.55
         marker.pose.position.y = 0.0
-        marker.pose.position.z = SPAWNZ + 0.35
+        marker.pose.position.z = self.spawnz + 0.35
         marker.pose.orientation.w = 1.0
 
         # set the scale & color of the score marker
@@ -407,7 +444,7 @@ class StickSim(Node):
             
             # Vertical extent of the tilted cylinder
             uz = abs(self.R[2, 2])
-            height = (LENGTH / 2 * uz + RADIUS * np.sqrt(max(0.0, 1.0 - uz**2)))
+            height = (LENGTH / 2 * uz + self.radius * np.sqrt(max(0.0, 1.0 - uz**2)))
             # check whether the stick has hit the ground
             if self.p[2] <= height:
                 self.p[2] = height

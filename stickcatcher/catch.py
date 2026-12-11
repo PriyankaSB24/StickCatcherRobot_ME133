@@ -23,7 +23,7 @@ from rclpy.node         import Node
 from geometry_msgs.msg  import PoseStamped, TwistStamped
 from geometry_msgs.msg  import TransformStamped
 from sensor_msgs.msg    import JointState
-from std_msgs.msg       import Header, Bool, String
+from std_msgs.msg       import Header, Bool, String, Float64MultiArray
 
 from utils.TransformHelpers        import *
 from utils.TrajectoryUtils         import goto, goto5, spline
@@ -41,10 +41,19 @@ FOOTSOLE = 0.07645
 
 # right hand home near midline; 0.25 m gap holds stick between both hands
 HOMERH  = np.array([0.30, -0.06, 1.20])
-HANDGAP = 0.25
+HOMEGAP = np.array([0.0, 0.25, 0.0])
 
-# ~0.75 m arm + ~0.30 m torso/leg squat & lean
+# when we catch, the hands go ON the stick, split along the stick axis
+# stick is 0.25 long so +-0.07 from the middle is still on it
+GRIPGAP = 0.14
+
+# reach.  arm ~0.75 m, but we dont want to lunge, so past NOSTEP we step
 ARMREACH  = 0.75
+NOSTEP   = 0.40    # horizontal dist (hand home -> catch pt) we can do w/o moving feet
+MAXSTEP  = 0.70    # max stance move from home (m) = step length of each foot
+VFOOT    = 4.00    # max swing foot speed (peak of the quintic), m/s
+STEPH    = 0.08    # foot lift height (m)
+STEP     = True    # turn off to compare (stress test)
 BODYREACH = 0.30
 REACH     = ARMREACH + BODYREACH
 
@@ -80,9 +89,15 @@ LIMITS = {
     'r_leg_aky':  ( -1.000,   0.700),
     'r_leg_akx':  ( -0.800,   0.800),
 }
-MARGIN = 0.10   # stop buffer (rad)
-WLIM   = 500.0  # limit weight inside margin
+MARGIN = 0.25   # start pushing away from a joint stop this close (rad)
+WLIM   = 50.0   # joints inside the margin get this much more "expensive" (scaled inverse)
 
+# (was 0.10 / 500: the weight went 1 -> 0.01 inside ONE tick for a fast shoulder, the joint
+#  bounced +-4 rad/s every tick = visible jitter.  wider margin + softer weight fixed it)
+WBASE  = np.array([0.3, 0.3, 0.3, 0.05, 0.05, 0.05])  # W^2 for virtual base: pelvis shouldnt
+# tilt to reach, let the torso/arms do it
+
+SQUAT  = 0.6    # pelvis drops this fraction of how low the hands go
 # Trajectory Generator Node  +   update()
 class TrajectoryNode(Node):
     def __init__(self, name, future):
@@ -122,8 +137,8 @@ class TrajectoryNode(Node):
         self.qhi  = np.array([LIMITS[n][1] for n in self.jointnames])
         self.qmrg = np.minimum(MARGIN, 0.10 * (self.qhi - self.qlo))
 
-        # 4 kin chains
-        # pelvis is the urdf root link
+        # 4 kin chains, all start at the pelvis (urdf root link)
+
         self.rhand = KinematicChain(self, 'pelvis', 'r_hand', self.torsojoints + self.rarmjoints)
         self.lhand = KinematicChain(self, 'pelvis', 'l_hand', self.torsojoints + self.larmjoints)
         self.lfoot = KinematicChain(self, 'pelvis', 'l_foot', self.llegjoints)
@@ -134,13 +149,14 @@ class TrajectoryNode(Node):
         self.crfoot = self.columns(self.rlegjoints)
 
         # Gains
-        self.lamfeet = 50.0
-        self.lam     = 20.0
-        self.lams    =  5.0
-        self.lamb    = 30.0
-        self.lamlim  = 10.0
-        self.gamma   =  0.05
-        self.lamcouple = 50.0
+        self.lamfeet = 50.0     # feet error (they are the contacts, so stiff)
+        self.lam     = 20.0     # hand mid + gap + wrists
+        self.lams    = 5.0      # posture: joints back to nominal
+        self.lamb    = 10.0     # posture: pelvis back over the feet
+        self.lamlim  = 10.0     # push off joint stops
+        self.gamfeet = 0.01     # damping feet inverse (knees go straight when pelvis rises)
+        self.gamma   =  0.05    # damping hand inverse
+        self.lamcouple = 50.0   
         self.lamrot = 20.0
         self.lamtask = np.concatenate((self.lamfeet * np.ones(12), self.lam * np.ones(3), self.lamcouple * np.ones(3), self.lamrot * np.ones(3)))
         self.rowweight = np.concatenate((10.0 * np.ones(12), np.ones(3), 10.0 * np.ones(3), np.ones(3)))
@@ -162,52 +178,63 @@ class TrajectoryNode(Node):
         self.qb0 = qb.copy()
         self.qj0 = qj.copy()
 
-        # Constraints
+
+        # foot home poses.  desired foot = home + that foot's offset oL(t) / oR(t)
         (self.plf0, self.Rlf0, _, _) = self.worldfkin(self.lfoot, self.clfoot, self.q)
         (self.prf0, self.Rrf0, _, _) = self.worldfkin(self.rfoot, self.crfoot, self.q)
         self.get_logger().info(
             "Feet are locked at at z = %.4f m (pelvis starts at %.4f m)"
             % (self.plf0[2], qb[2]))
-        self.dLR = np.array([0.0, HANDGAP, 0.0])
-        self.catchhand = 'right'
 
-        # ---------------- settle into the home stance -------------------
+        # foot offsets from home (x, y, lift) + velocities.  o = stance center offset
+        self.oL, self.oR = np.zeros(3), np.zeros(3)
+        self.vL, self.vR = np.zeros(3), np.zeros(3)
+        self.o  = np.zeros(3) 
+
+        # settle into the home stance
         # Rather than guessing arm angles, run the same IK we use in the
         # loop until the coupled pair sits at HOMERH / HOMERH + dLR.
         self.homepose()
 
         # nominal
-        self.q0  = self.q.copy()
         self.qb0 = self.q[0:self.NB].copy()
         self.qj0 = self.q[self.NB:].copy()
 
-        (self.prh0, self.Rrh0, _, _) = self.handfkin('right')
-        (self.plh0, self.Rlh0, _, _) = self.handfkin('left')
-        self.phome = self.prh0.copy()
-        self.Rd = self.Rrh0.copy()
-        self.RA = self.Rrh0.copy()
-        self.rvec = np.zeros(3)
+        (self.prh0, self.Rrh0, _, _) = self.worldfkin(self.rhand, self.crhand, self.q)
+        (self.plh0, self.Rlh0, _, _) = self.worldfkin(self.lhand, self.clhand, self.q)
+        self.pm0 = 0.5 * (self.prh0 + self.plh0)           # home hand midpoint
+        self.prh, self.plh = self.prh0.copy(), self.plh0.copy()   # latest hand positions (refreshed every tick)
+        self.sigs = (1.0, 1.0)              # singular values for the debug plots (refreshed 1 in 5 ticks)
+        self.nticks = 0
+        self.d0  = self.plh0 - self.prh0               # home hand gap
 
-        # Move the (right) hand from pA to pB, world frame now
-        self.pA     = self.phome.copy()
-        self.pB     = self.phome.copy()
+        # segment start (A) / end (B) for everything we spline
+        self.oLA, self.oRA, self.oB = np.zeros(3), np.zeros(3), np.zeros(3)
+        self.lead = 'left'
+        self.pmA, self.pmB = self.pm0.copy(), self.pm0.copy()
+        self.dA,  self.dB  = self.d0.copy(),  self.d0.copy()
+        self.RrA, self.RrB = self.Rrh0.copy(), self.Rrh0.copy()
+        self.RlA, self.RlB = self.Rlh0.copy(), self.Rlh0.copy()
         self.tstart = 0.0
+        self.Tseg   = 1.0
 
         # Latest stick position & orientation (world frame), and the previous height
         self.pstick = None
-        self.zlast  = 0.0
         self.vstick = np.zeros(3)
         self.Rstick = np.eye(3)
         self.wstick = None
 
         # State machine 
         self.sm   = StateMachine()
-        self.Tseg = TREACH
+        self.plan = None     # (pc, tau, oB, u) picked by choosecatch
 
         # Node logistics
         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
         self.pubhand  = self.create_publisher(PoseStamped, '/hand', 10)
+        self.pubrh    = self.create_publisher(PoseStamped, '/hand/right', 10)
+        self.publh    = self.create_publisher(PoseStamped, '/hand/left', 10)
         self.pubgrab  = self.create_publisher(Bool, '/stick/grab', 10)
+        self.pubdebug = self.create_publisher(Float64MultiArray, '/catch/debug', 10)
 
         # Broadcast the world -> pelvis transform.
         self.broadcaster = tf2_ros.TransformBroadcaster(self)
@@ -223,6 +250,8 @@ class TrajectoryNode(Node):
         self.dt    = 0.01                       # 100Hz.
         self.t     = -self.dt                   # Seconds since start
         self.now   = self.get_clock().now()
+        self.lastclk = None
+        self.dtlist = []
         self.timer = self.create_timer(self.dt, self.update)
         self.get_logger().info("Running with dt of %f seconds (%fHz)" %
                                (self.dt, 1/self.dt))
@@ -245,23 +274,15 @@ class TrajectoryNode(Node):
 
     # pelvis pose from the 6 virtual base DOFs.   slide x/y/z, then yaw, pitch, roll.
     def baseRp(self, qb):
-        Rwp = (Rotn(np.array([0.0, 0.0, 1.0]), qb[3]) @
-               Rotn(np.array([0.0, 1.0, 0.0]), qb[4]) @
-               Rotn(np.array([1.0, 0.0, 0.0]), qb[5]))
+        Rwp = Rotz(qb[3]) @ Roty(qb[4]) @ Rotx(qb[5])
         return (Rwp, np.array([qb[0], qb[1], qb[2]]))
 
     
     def baseaxes(self, qb):
-        ez = np.array([0.0, 0.0, 1.0])
-        ey = np.array([0.0, 1.0, 0.0])
-        ex = np.array([1.0, 0.0, 0.0])
-        Rz = Rotn(ez, qb[3])
-        Ry = Rotn(ey, qb[4])
-
         A = np.zeros((3, 3))
-        A[:, 0] = ez
-        A[:, 1] = Rz @ ey
-        A[:, 2] = Rz @ Ry @ ex
+        A[:, 0] = nz()
+        A[:, 1] = Rotz(qb[3]) @ ny()
+        A[:, 2] = Rotz(qb[3]) @ Roty(qb[4]) @ nx()
         return A
 
     # Forward kinematics through the virtual base: take a chain that is
@@ -293,15 +314,7 @@ class TrajectoryNode(Node):
 
         return (pw, Rw, Jvw, Jww)
 
-    # Joint weights for the inverse
-    def weights(self):
-        w = np.ones(self.N)
-        slack = np.minimum(self.q[self.NB:] - self.qlo,
-                           self.qhi - self.q[self.NB:])
-        tight = np.clip(1.0 - np.maximum(slack, 0.0) / self.qmrg, 0.0, 1.0)
-        w[self.NB:] = 1.0 + WLIM * tight**2
-        return w
-
+    # push joints back when they get within the margin of a stop (secondary task)
     def limitpush(self):
         q    = self.q[self.NB:]
         push = np.zeros(self.NJ)
@@ -311,177 +324,189 @@ class TrajectoryNode(Node):
                         self.lamlim * (self.qhi - self.qmrg - q), push)
         return push
 
-    # Get the selected catching hand in the world frame
-    def handfkin(self, hand=None):
-        if hand is None:
-            hand = self.catchhand
-        if hand == 'right':
-            return self.worldfkin(self.rhand, self.crhand, self.q)
-        else:
-            return self.worldfkin(self.lhand, self.clhand, self.q)
+    # damped inverse  J^T (J J^T + gamma^2 I)^-1
+    def dinv(self, J, gam):
+        return J.T @ np.linalg.inv(J @ J.T + gam**2 * np.eye(J.shape[0]))
+    
 
-    # Desired hand orientation perpendicular to the stick
-    def catchorientation(self, Rhand, Rstick):
-        # Stick long axis
-        u = Rstick[:, 2]
+    # joint weights W^2: 1 normally, drops toward 1/(1+WLIM) as a joint gets near its stop
+    # so the inverse would rather use other joints
+    def weights(self):
+        w2 = np.ones(self.N)
+        w2[0:self.NB] = WBASE
+        slack = np.minimum(self.q[self.NB:] - self.qlo, self.qhi - self.q[self.NB:])
+        tight = np.clip(1.0 - np.maximum(slack, 0.0) / self.qmrg, 0.0, 1.0)
+        w2[self.NB:] = 1.0 / (1.0 + WLIM * tight**2)
+        return w2
 
-        # Current wrist direction
+    # Desired wrist orientation perpendicular to the stick axis u
+    # (min rotation that takes the wrist x axis into the plane perp to u)
+    def catchorientation(self, Rhand, u):
         a = Rhand[:, 0]
-
-        # Project wrist onto plane perpendicular to stick
         ad = a - np.dot(a, u) * u
-
-        # Handle the case where wrist and stick are parallel
+        # wrist parallel to stick -> pick the spin axis (y), always perp to u
         if np.linalg.norm(ad) < 1e-6:
-            ad = np.array([0.0, 1.0, 0.0])
+            ad = ny()
         ad = ad / np.linalg.norm(ad)
 
-        # Minimum rotation from current to desired wrist
-        axis = np.cross(a, ad)
+        axis = cross(a, ad)
         s = np.linalg.norm(axis)
         c = np.clip(np.dot(a, ad), -1.0, 1.0)
         if s < 1e-6:
             return Rhand.copy()
-        axis = axis / s
-        angle = atan2(s, c)
+        return Rotn(axis / s, np.arctan2(s, c)) @ Rhand
 
-        return Rotn(axis, angle) @ Rhand
-    
-    #rotation vector: axis * angle, world frame so it takes R1 to R2
-    def rotvec(self, R1, R2):
-        R = R2 @ R1.T
-        v = 0.5 * np.array([R[2,1] - R[1,2], R[0,2] - R[2,0], R[1,0] - R[0,1]])
-        s = np.linalg.norm(v)
-        if s < 1e-9:
+    # where should the feet go so pc is within NOSTEP of the hand home
+    def stanceoffset(self, pc):
+        if not STEP:
             return np.zeros(3)
-        return v / s * atan2(s, 0.5 * (np.trace(R) - 1.0))
+        d = pc - self.pm0
+        d[2] = 0.0
+        dist = np.linalg.norm(d)
+        if dist <= NOSTEP:
+            return np.zeros(3)
+        o = d * (1.0 - NOSTEP / dist)         # only step the extra bit
+        if np.linalg.norm(o) > MAXSTEP:
+            o = o * MAXSTEP / np.linalg.norm(o)
+        return o
 
-    #weighted damped inverse
-    def wdls(self, J, xdot, qdots):
-        Jr = self.rowweight[:, None] * J
-        xr = self.rowweight * xdot
-        winv = 1.0 / self.weights()
-        A = (Jr * winv) @ Jr.T + self.gamma**2 * np.eye(Jr.shape[0])
-        return qdots + winv * (Jr.T @ np.linalg.solve(A, xr - Jr @ qdots))
-    
-    # Choose the hand requiring the least joint motion
-    def choosehand(self):
+    # one foot's step: wait until T0, swing from oA to oB during T0..T1, lift in z
+    #   xy:  quintic s(t),  z: h*4s(1-s)  (0 at both ends, h in the middle)
+    def footstep(self, t, T0, T1, oA, oB):
+        if t <= T0 or np.linalg.norm(oB - oA) < 0.02:
+            return (oA.copy() if t <= T0 else oB.copy(), vzero())
+        if t >= T1:
+            return (oB.copy(), vzero())
+        (s, sdot) = goto5(t - T0, T1 - T0, 0.0, 1.0)
+        p = pinter(oA, oB, s)
+        v = vinter(oA, oB, sdot)
+        p[2] = STEPH * 4.0 * s * (1.0 - s)
+        v[2] = STEPH * 4.0 * (1.0 - 2.0 * s) * sdot
+        return (p, v)
+
+    # Pick the catch height (and stance) that needs the least joint velocity
+    def choosecatch(self):
         if self.pstick is None or self.wstick is None:
-            return None, None, None
-        besthand = None
-        bestpc = None
-        besttau = None
+            return None
+        best = None
         bestcost = np.inf
 
-        #computing these things as they do not depend on the candidate
+        # stuff that doesnt depend on the candidate
+        (prh, Rrh, Jv_r, Jw_r) = self.worldfkin(self.rhand, self.crhand, self.q)
+        (plh, Rlh, Jv_l, Jw_l) = self.worldfkin(self.lhand, self.clhand, self.q)
         (_, _, Jv_lf, Jw_lf) = self.worldfkin(self.lfoot, self.clfoot, self.q)
         (_, _, Jv_rf, Jw_rf) = self.worldfkin(self.rfoot, self.crfoot, self.q)
-        hands = {h: self.handfkin(h) for h in ['right', 'left']}
-        Jcoup = hands['left'][2] - hands['right'][2]
-        zero3 = np.zeros(3)
+        J = np.vstack((Jv_lf, Jw_lf, Jv_rf, Jw_rf,
+                       0.5 * (Jv_r + Jv_l), Jv_l - Jv_r, Jw_r, Jw_l))
+        Jinv = self.dinv(J, self.gamma)
+        pm = 0.5 * (prh + plh)
+        dnow = plh - prh
 
-        for hand in ['right', 'left']:
-            # Current position of candidate catching hand
-            (phand, Rhand, Jv, Jw) = hands[hand]
-            J = np.vstack((Jv_lf, Jw_lf, Jv_rf, Jw_rf, Jv, Jcoup, Jw))
-            home = self.phome if hand == 'right' else self.phome + self.dLR
+        for pc, tau in feasible_intercepts(self.pstick, self.vstick, pm, vmax=4.0):
+            oB = self.stanceoffset(pc)
+            # still too far from the (moved) body?
+            if np.linalg.norm(pc - (self.pm0 + oB)) > ARMREACH:
+                continue
+            # each foot gets half the time for its step, has to get there in time
+            dstep = max(np.linalg.norm(oB - self.oL), np.linalg.norm(oB - self.oR))
+            vfoot = 1.875 * dstep / (tau / 2)
+            if vfoot > VFOOT:
+                continue
 
-            # Find a feasible interception
-            for pc, tau in feasible_intercepts(self.pstick, self.vstick, phand):
-                if np.linalg.norm(pc - home) > REACH:
-                    continue
+            # stick axis at the catch, flip sign so hands dont swap
+            Rc = predict_rotation(self.Rstick, self.wstick, tau)
+            u  = Rc[:, 2]
+            if np.dot(u, dnow) < 0:
+                u = -u
+            RrB = self.catchorientation(Rrh, u)
+            RlB = self.catchorientation(Rlh, u)
 
-                # Predict stick orientation at interception
-                Rc = predict_rotation(self.Rstick, self.wstick, tau)
+            # peak task velocities of the quintics (1.875 * distance / T)
+            vo = 1.875 * (oB - self.o) / tau    # (average foot speed, close enough for the cost)
+            vm = 1.875 * (pc - pm) / tau
+            vd = 1.875 * (GRIPGAP * u - dnow) / tau
+            (ax, an) = axisangle_from_R(Rrh.T @ RrB)
+            wr = 1.875 * (Rrh @ ax) * an / tau
+            (ax, an) = axisangle_from_R(Rlh.T @ RlB)
+            wl = 1.875 * (Rlh @ ax) * an / tau
+            xdot = np.concatenate((vo, np.zeros(3), vo, np.zeros(3), vm, vd, wr, wl))
 
-                # Desired wrist orientation for this candidate
-                Rd = self.catchorientation(Rhand, Rc)
+            # how hard is it?  size of the joint velocity we'd need
+            cost = np.linalg.norm(Jinv @ xdot)
+            if cost < bestcost:
+                bestcost = cost
+                best = (pc, tau, oB, u, RrB, RlB)
 
-                # peak task velocities of quintic (1.875 * distance / T)
-                v = 1.875 * (pc - phand) / tau
-                w = 1.875 * self.rotvec(Rhand, Rd) / tau
-                xdot = np.concatenate((np.zeros(12), v, zero3, w))
-
-                # Compare required joint velocity magnitudes
-                cost = np.linalg.norm(self.wdls(J, xdot, np.zeros(self.N)))
-                if cost < bestcost:
-                    bestcost = cost
-                    besthand = hand
-                    bestpc = pc
-                    besttau = tau
-
-        return besthand, bestpc, besttau
+        return best
 
     # IKin
-    # qdot = qdots + Winv J' (J Winv J' + gamma^2 I)^-1 (xdot - J qdots)
-    # Whole-body weighted damped inverse kinematics
-    def ikstep(self, pdr, vdr, pdl, vdl, hand=None, Rd=None, wd=np.zeros(3)):
-        if hand is None:
-            hand = self.catchhand
+    # task 1 (feet):   qdot1 = J1# xr1
+    # task 2 (hands):  qdot2 = (J2 N1)# (xr2 - J2 qdot1)          N1 = I - J1# J1
+    # task 3 (posture) in the null space of both:  N12 qdots      N12 = N1 (I - (J2 N1)# (J2 N1))
+    def ikstep(self, pfl, pfr, vfl, vfr, pmd, vmd, dd, vdd, Rrd, wrd, Rld, wld, qbnom):
 
         # Forward kinematics for both hands and feet
-        (prh, Rrh, Jv_rh, Jw_rh) = self.worldfkin(self.rhand, self.crhand, self.q)
-        (plh, Rlh, Jv_lh, Jw_lh) = self.worldfkin(self.lhand, self.clhand, self.q)
+        (prh, Rrh, Jv_r, Jw_r) = self.worldfkin(self.rhand, self.crhand, self.q)
+        (plh, Rlh, Jv_l, Jw_l) = self.worldfkin(self.lhand, self.clhand, self.q)
         (plf, Rlf, Jv_lf, Jw_lf) = self.worldfkin(self.lfoot, self.clfoot, self.q)
         (prf, Rrf, Jv_rf, Jw_rf) = self.worldfkin(self.rfoot, self.crfoot, self.q)
+        self.plf, self.prf = plf, prf      # for the debug topic
 
-        # Select the primary catching hand
-        if hand == 'right':
-            ehand = ep(pdr, prh)
-            Jhand = Jv_rh
-            vhand = vdr
-            phand = prh
-            Rhand = Rrh
-            Jrot = Jw_rh
-        else:
-            ehand = ep(pdl, plh)
-            Jhand = Jv_lh
-            vhand = vdl
-            phand = plh
-            Rhand = Rlh
-            Jrot = Jw_lh
+        # ---- task 1: feet (stance foot locked, swing foot follows its step, both stay flat) ----
+        J1 = np.vstack((Jv_lf, Jw_lf, Jv_rf, Jw_rf))
+        e1 = np.concatenate((ep(pfl, plf), eR(self.Rlf0, Rlf),
+                             ep(pfr, prf), eR(self.Rrf0, Rrf)))
+        xr1 = np.concatenate((vfl, vzero(), vfr, vzero())) + self.lamfeet * e1
 
-        # Orientation task
-        if Rd is None:
-            erot = np.zeros(3)
-            Jrot = np.zeros((3, self.N))
-        else:
-            erot = eR(Rd, Rhand)
+        # ---- task 2: hands ----
+        #   midpoint  pm = (pr + pl)/2   ->  Jm = (Jv_r + Jv_l)/2
+        #   gap       d  = pl - pr       ->  Jd = Jv_l - Jv_r
+        J2 = np.vstack((0.5 * (Jv_r + Jv_l), Jv_l - Jv_r, Jw_r, Jw_l))
+        e2 = np.concatenate((ep(pmd, 0.5 * (prh + plh)), ep(dd, plh - prh),
+                             eR(Rrd, Rrh), eR(Rld, Rlh)))
+        xr2 = np.concatenate((vmd, vdd, wrd, wld)) + self.lam * e2
 
-        # Direct relative-position constraint between the hands
-        ecoup = (pdl - pdr) - (plh - prh)
-        Jcoup = Jv_lh - Jv_rh
-        vcoup = vdl - vdr
-
-        # Task errors
-        e = np.concatenate((ep(self.plf0, plf), eR(self.Rlf0, Rlf),
-                            ep(self.prf0, prf), eR(self.Rrf0, Rrf),
-                            ehand, ecoup, erot))
-
-        # Combined Jacobian
-        J = np.vstack((Jv_lf, Jw_lf,
-                       Jv_rf, Jw_rf,
-                       Jhand, Jcoup, Jrot))
-
-        # Desired task velocity
-        xdot = np.concatenate((np.zeros(12), vhand, vcoup, wd)) + self.lamtask * e
-
-        # Secondary task: prefer nominal body posture
+        # ---- task 3: posture ----
         qdots = np.zeros(self.N)
-        qdots[0:self.NB] = (self.lamb * (self.qb0 - self.q[0:self.NB]))
-        qdots[self.NB:] = (self.lams * (self.qj0 - self.q[self.NB:]) + self.limitpush())
+        qdots[0:self.NB] = self.lamb * (qbnom - self.q[0:self.NB])
+        qdots[self.NB:]  = self.lams * (self.qj0 - self.q[self.NB:]) + self.limitpush()
 
-        # Weighted damped inverse kinematics
-        qdot = self.wdls(J, xdot, qdots)
+        # ---- scaled joint velocities (HW6):  qdot = W qbardot,  Jbar = J W ----
+        # W small for the virtual base + joints near a stop -> those move less
+        # (did W^2 J^T(..)^-1 on task 2 only first, but then qdot2 is NOT in the
+        #  null space of the feet anymore -> feet slid 3cm.  scaling everything fixes it)
+        W   = np.sqrt(self.weights())
+        J1s = J1 * W
+        J2s = J2 * W
 
-        return qdot, e, phand
+        # ---- prioritized solve (in scaled coords) ----
+        I = np.eye(self.N)
+        J1inv = self.dinv(J1s, self.gamfeet)
+        qdot1 = J1inv @ xr1
+        N1 = I - J1inv @ J1s
+
+        J2b = J2s @ N1
+        J2binv = self.dinv(J2b, self.gamma)
+        qdot2 = J2binv @ (xr2 - J2s @ qdot1)
+
+        # null space of both (nested).  had  I - J#J with J = [J1;J2] first but the
+        # damping (gamma=0.05) leaks posture into the feet
+        N12 = N1 @ (I - J2binv @ J2b)
+
+        qdot = W * (qdot1 + qdot2 + N12 @ (qdots / W))
+
+        e = np.concatenate((e1, e2))
+        return qdot, e, np.vstack((J1, J2))
 
     # Settle the body into the home stance before we start publishing
-    def homepose(self, dt=0.01, iters=2000, tol=1e-4):
-        pdr = HOMERH
-        pdl = HOMERH + self.dLR
+    def homepose(self, dt=0.01, iters=2000, tol=0.03):
+        pmd = HOMERH + 0.5 * HOMEGAP
+        arms = self.NB + np.concatenate((self.columns(self.rarmjoints), self.columns(self.larmjoints)))
         for i in range(iters):
-            (qdot, e, _) = self.ikstep(pdr, np.zeros(3), pdl, np.zeros(3))
+            # dont pull the arms back to the guessed angles, let them go wherever
+            # reaches HOMERH (otherwise the posture task drags the pelvis backwards)
+            self.qj0[arms - self.NB] = self.q[arms]
+            (qdot, e, _) = self.ikstep_home(pmd)
             self.q = self.q + dt * qdot
             if np.linalg.norm(qdot) < tol:
                 break
@@ -495,7 +520,16 @@ class TrajectoryNode(Node):
             "Home stance settled in %d steps, hand error %.4f m" % (i+1, ehand))
         if ehand > 0.01:
             self.get_logger().warn(
-                "Home stance is %.3f m off - check HOMERH / HANDGAP" % ehand)
+                "Home stance is %.3f m off - check HOMERH / HOMEGAP" % ehand)
+
+    # home: no wrist task yet (we dont know what orientation we want), so just
+    # hold the wrists where they are -> desired R = current R
+    def ikstep_home(self, pmd):
+        (_, Rrh, _, _) = self.worldfkin(self.rhand, self.crhand, self.q)
+        (_, Rlh, _, _) = self.worldfkin(self.lhand, self.clhand, self.q)
+        return self.ikstep(self.plf0, self.prf0, vzero(), vzero(),
+                           pmd, vzero(), HOMEGAP, vzero(),
+                           Rrh, vzero(), Rlh, vzero(), self.qb0)
 
 
     #----------------------------subscriber------------------------------
@@ -505,7 +539,6 @@ class TrajectoryNode(Node):
         T = T_from_Pose(msg.pose)
         self.pstick = p_from_T(T)
         self.Rstick = R_from_T(T)
-        self.zlast = self.pstick[2]
 
     # Receive linear and angular velocity
     def recvtwist(self, msg):
@@ -517,110 +550,137 @@ class TrajectoryNode(Node):
     def recvresult(self, msg):
         if msg.data in ['CAUGHT', 'MISSED']:
             self.sm.setresult(msg.data)
+            # how late were the ticks during this drop (should be ~10 ms)?
+            if len(self.dtlist) > 0:
+                d = 1000.0 * np.array(self.dtlist[-80:])
+                self.get_logger().info("tick dt over the last 0.8s: mean %.1f ms, max %.0f ms" % (d.mean(), d.max()))
             self.pstick = None
-            self.zlast = 0.0
             self.vstick = np.zeros(3)
             self.wstick = None
             self.get_logger().info(msg.data)
 
-    # clip the catch point back to something the body can actually get to
-    def catchpoint(self, pstick):
-        pd = np.asarray(pstick).reshape(3).copy()
 
-        d = pd - self.phome
-        if np.linalg.norm(d) > REACH:
-            pd = self.phome + d * REACH / np.linalg.norm(d)
-        return pd
-
-    # Start a new trajectory from the current catching hand
-    def newsegment(self, pB, T, RB):
-        (p, R, _, _) = self.handfkin()
-        self.RA = R.copy()
-        self.rvec = self.rotvec(R, RB)
-        self.pA = p.copy()
-        self.pB = np.asarray(pB).copy()
+    # Start a new segment from wherever we are now to (oB, pmB, dB, RrB, RlB)
+    def newsegment(self, T, oB, pmB, dB, RrB, RlB):
+        (prh, Rrh, _, _) = self.worldfkin(self.rhand, self.crhand, self.q)
+        (plh, Rlh, _, _) = self.worldfkin(self.lhand, self.clhand, self.q)
+        self.oLA, self.oRA = self.oL.copy(), self.oR.copy()
+        self.oB = np.asarray(oB).copy()
+        self.oB[2] = 0.0
+        # lead foot = the one on the side we're stepping toward (left if going +y)
+        d = self.oB - 0.5 * (self.oLA + self.oRA)
+        self.lead = 'left' if d[1] >= 0.0 else 'right'
+        self.pmA, self.pmB = 0.5 * (prh + plh), np.asarray(pmB).copy()
+        self.dA,  self.dB  = plh - prh, np.asarray(dB).copy()
+        self.RrA, self.RrB = Rrh.copy(), RrB.copy()
+        self.RlA, self.RlB = Rlh.copy(), RlB.copy()
         self.Tseg = max(T, 0.05)
         self.tstart = self.t
+
+    # one IK step of the whole body at time tt, step size dt
+    def track(self, tt, dt):
+        # Desired trajectory: everything rides the same quintic in time
+        tseg = tt - self.tstart
+        if tseg < self.Tseg:
+            (s, sdot) = goto5(tseg, self.Tseg, 0.0, 1.0)
+        else:
+            (s, sdot) = (1.0, 0.0)
+
+     # straight lines for positions (pinter/vinter), axis-angle for wrists (Rinter/winter)
+        # 2 steps: lead foot in the 1st half of the segment, trail foot in the 2nd half
+        Th = 0.5 * self.Tseg
+        if self.lead == 'left':
+            (self.oL, self.vL) = self.footstep(tseg, 0.0, Th, self.oLA, self.oB)
+            (self.oR, self.vR) = self.footstep(tseg, Th, self.Tseg, self.oRA, self.oB)
+        else:
+            (self.oR, self.vR) = self.footstep(tseg, 0.0, Th, self.oRA, self.oB)
+            (self.oL, self.vL) = self.footstep(tseg, Th, self.Tseg, self.oLA, self.oB)
+        self.o = 0.5 * (self.oL + self.oR)
+        self.o[2] = 0.0
+        pmd = pinter(self.pmA, self.pmB, s)
+        vmd = vinter(self.pmA, self.pmB, sdot)
+        dd  = pinter(self.dA, self.dB, s)
+        vdd = vinter(self.dA, self.dB, sdot)
+        Rrd = Rinter(self.RrA, self.RrB, s)
+        wrd = winter(self.RrA, self.RrB, sdot)
+        Rld = Rinter(self.RlA, self.RlB, s)
+        wld = winter(self.RlA, self.RlB, sdot)
+
+        # feet follow their steps, pelvis follows the middle of the feet
+        pfl = self.plf0 + self.oL
+        pfr = self.prf0 + self.oR
+        qbnom = self.qb0 + np.concatenate((self.o, np.zeros(3)))
+        # squat when the hands go low (dont just bend the back)
+        qbnom[2] += SQUAT * min(pmd[2] - self.pm0[2], 0.0)
+
+        # Whole-body inverse kinematics
+        (qdot, e, J) = self.ikstep(pfl, pfr, self.vL, self.vR, pmd, vmd, dd, vdd,
+                                   Rrd, wrd, Rld, wld, qbnom)
+
+        # Integrate joint velocities
+        self.q = self.q + dt * qdot
+
+        return (qdot, e, J, tseg)
 
     #-------------------------------Update-------------------------------
 
     def update(self):
         # increment time and get the current time
-        self.t = self.t + self.dt
-        self.now = self.now + rclpy.time.Duration(seconds=self.dt)
+        # use the real time since the last tick (if the laptop is slow the
+        # ticks come late and a fixed dt makes us fall behind the stick)
+        clk = self.get_clock().now()
+        if self.lastclk is None:
+            self.dt = 0.01
 
-        # Current position of the selected catching hand
-        (phand, _, _, _) = self.handfkin()
-
-        # Look for a new interception while waiting or resetting
-        if self.sm.state in [WAIT, RESET]:
-            hand, pc, tau = self.choosehand()
         else:
-            hand, pc, tau = None, None, None
+            # a freeze longer than 0.1 s is just lost (catching up on a 2 s freeze
+            # throws the IK around), so cap it
+            self.dt = min(max((clk - self.lastclk).nanoseconds * 1e-9, 0.005), 0.1)
+        self.lastclk = clk
+        self.dtreal = self.dt
+        self.dtlist = self.dtlist[-99:] + [self.dt]
+        self.t = self.t + self.dtreal
+        self.now = self.now + rclpy.time.Duration(seconds=self.dtreal)
+
+        # hands from the end of the last tick (same q, so no need to redo the fkin)
+        prh, plh = self.prh, self.plh
+        pm = 0.5 * (prh + plh)
+
+        # Look for a catch while waiting or resetting
+        if self.sm.state in [WAIT, RESET]:
+            self.plan = self.choosecatch()
+        pc, tau = (self.plan[0], self.plan[1]) if self.plan is not None else (None, None)
 
         # Update the controller state machine
         prev = self.sm.state
-        state = self.sm.update(self.t, phand, self.pstick, pc, tau)
+        state = self.sm.update(self.t, pm, self.pstick, pc, tau)
 
         # Start a new trajectory when changing states
         if state != prev:
             if state == STEP_REACH:
-                # Lock in the selected catching hand
-                self.catchhand = hand
-                # Predict stick orientation at interception
-                tau = self.sm.thit - self.t
-                Rc = predict_rotation(self.Rstick, self.wstick, tau)
-                # Current orientation of selected catching hand
-                (_, Rhand, _, _) = self.handfkin()
-                self.newsegment(self.sm.phit, tau, self.catchorientation(Rhand, Rc))
-                # Desired catching orientation
-                self.get_logger().info("New drop - %s hand reaching to " "(%.2f, %.2f, %.2f)" % (self.catchhand, self.pB[0], self.pB[1], self.pB[2]))
+                (pc, tau, oB, u, RrB, RlB) = self.plan
+                self.newsegment(self.sm.thit - self.t, oB, pc, GRIPGAP * u, RrB, RlB)
+                self.get_logger().info(
+                    "New drop - reach to (%.2f, %.2f, %.2f), step feet (%.2f, %.2f), %.2fs" % (pc[0], pc[1], pc[2], oB[0], oB[1], tau))
             elif state == GRAB:
                 # hold the actual current catching position & orientation
-                (p, R, _, _) = self.handfkin()
-                self.newsegment(p.copy(), self.sm.tgrab, R)
+                (_, Rrh, _, _) = self.worldfkin(self.rhand, self.crhand, self.q)
+                (_, Rlh, _, _) = self.worldfkin(self.lhand, self.clhand, self.q)
+                self.newsegment(self.sm.tgrab, self.o, pm, plh - prh, Rrh, Rlh)
             elif state == RESET:
-                # Return both hands to their nominal home positions
-                self.catchhand = 'right'
-                self.newsegment(self.phome.copy(), self.sm.treset, self.Rrh0)
+                # step back home (2 steps again), hands back home
+                self.newsegment(self.sm.treset, np.zeros(3), self.pm0, self.d0,
+                                self.Rrh0, self.Rlh0)
             elif state == WAIT:
-                # Continue holding the home position
-                self.catchhand = 'right'
-                self.newsegment(self.phome.copy(), 1.0, self.Rrh0)
+                self.newsegment(1.0, np.zeros(3), self.pm0, self.d0,
+                                self.Rrh0, self.Rlh0)
 
-        # Desired reaching trajectory
-        tseg = self.t - self.tstart
-        if tseg < self.Tseg:
-            (pd, vd) = goto5(tseg, self.Tseg, self.pA, self.pB)
-            (s, sdot) = goto5(tseg, self.Tseg, 0.0, 1.0)
-        else:
-            (pd, vd) = (self.pB, vzero())
-            (s, sdot) = (1.0, 0.0)
-
-        #desired wrist orientation and angular velocity
-        angle = np.linalg.norm(self.rvec)
-        if angle > 1e-9:
-            axis = self.rvec / angle 
-        else:
-            axis = np.array([0.0, 0.0, 1.0])
-        self.Rd = Rotn(axis, angle * s) @ self.RA
-        wd = self.rvec * sdot
-
-        # Desired coupled hand positions and velocities
-        if self.catchhand == 'right':
-            pdr = pd
-            pdl = pd + self.dLR
-        else:
-            pdl = pd
-            pdr = pd - self.dLR
-        vdr = vd
-        vdl = vd
-
-        # Whole-body inverse kinematics
-        (qdot, e, _) = self.ikstep(pdr, vdr, pdl, vdl, hand=self.catchhand, Rd=self.Rd, wd=wd)
-
-        # Integrate joint velocities
-        self.q = self.q + self.dt * qdot
+        # if a tick came late take several small IK steps so the robot catches up
+        # with the trajectory (time runs at the real rate, steps stay small)
+        nsub = int(np.ceil(self.dtreal / 0.02))
+        for k in range(nsub):
+            tt = self.t - self.dtreal + (k + 1) * self.dtreal / nsub
+            (qdot, e, J, tseg) = self.track(tt, self.dtreal / nsub)
 
         # Enforce joint limits
         qj = self.q[self.NB:]
@@ -630,13 +690,15 @@ class TrajectoryNode(Node):
             self.get_logger().warn("Clamped at a joint stop: %s" % ', '.join(bad))
 
         # Tracking errors
+        self.e = e
+        self.Jlast = J
         efeet = np.linalg.norm(e[0:12])
-        ehand = np.linalg.norm(e[12:15])
-        ecoup = np.linalg.norm(e[15:18])
-        if ehand > 0.5:
-            self.get_logger().warn("Catching hand error %.3f m" % ehand)
-        if ecoup > 0.03:
-            self.get_logger().warn("Hand coupling error %.3f m" % ecoup)
+        emid  = np.linalg.norm(e[12:15])
+        egap  = np.linalg.norm(e[15:18])
+        if emid > 0.05:
+            self.get_logger().warn("Catching hand error %.3f m" % emid)
+        if egap > 0.03:
+            self.get_logger().warn("Hand coupling error %.3f m" % egap)
         if efeet > 0.02:
             self.get_logger().warn("Feet slipped %.4f" % efeet)
         erot = np.linalg.norm(e[18:21])
@@ -655,9 +717,25 @@ class TrajectoryNode(Node):
         trans = Transform_from_Rp(Rwp, pwp)
         self.broadcaster.sendTransform(TransformStamped(header=header, child_frame_id='pelvis', transform=trans))
 
-        # Publish the SELECTED catching hand
-        (pwh, Rwh, _, _) = self.handfkin()
-        self.pubhand.publish(PoseStamped(header=header, pose=Pose_from_Rp(Rwh, pwh)))
+        # publish both hands and midpoint
+        (prh, Rrh, _, _) = self.worldfkin(self.rhand, self.crhand, self.q)
+        (plh, Rlh, _, _) = self.worldfkin(self.lhand, self.clhand, self.q)
+        self.prh, self.plh = prh, plh
+        self.pubrh.publish(PoseStamped(header=header, pose=Pose_from_Rp(Rrh, prh)))
+        self.publh.publish(PoseStamped(header=header, pose=Pose_from_Rp(Rlh, plh)))
+        self.pubhand.publish(PoseStamped(header=header, pose=Pose_from_Rp(Rrh, 0.5 * (prh + plh))))
+
+        # debug numbers for the plots (ros2 bag record, then plotcatch)
+        # svd is slow, 20 Hz is plenty for a plot
+        self.nticks += 1
+        if self.nticks % 5 == 0:
+            self.sigs = (np.linalg.svd(J[0:12], compute_uv=False)[-1],
+                         np.linalg.svd(J, compute_uv=False)[-1])
+        plf, prf = self.plf, self.prf
+        feet = 0.5 * (plf + prf) - 0.5 * (self.plf0 + self.prf0)
+        dbg = [efeet, emid, egap, erot, self.sigs[0], self.sigs[1], self.o[0], self.o[1], feet[0], feet[1],
+               plf[2] - self.plf0[2], prf[2] - self.prf0[2]]
+        self.pubdebug.publish(Float64MultiArray(data=[float(x) for x in dbg]))
 
         # Grab near the interception and hold after catching
         grab = ((state == STEP_REACH and tseg >= self.Tseg - 0.15) or state == GRAB)
